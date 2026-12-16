@@ -2,45 +2,50 @@
 SmartDoc - document question answering (RAG) in a single Streamlit file.
 
 Setup
-    pip install "streamlit>=1.40" google-genai pypdf numpy python-docx
+    pip install -r requirements.txt
 
-API key (any one of these)
-    export GEMINI_API_KEY="your-key"
-    .streamlit/secrets.toml  ->  GEMINI_API_KEY = "your-key"
-    or paste it into the sidebar field when the app starts
+Set the server-side Gemini key in .streamlit/secrets.toml, a local .env file,
+or Streamlit Cloud Secrets. The visitor interface never accepts API keys.
 
 Run
     streamlit run app.py
 
 Pipeline
-    upload -> extract text (PDF / DOCX / TXT / MD) -> paragraph-aware chunking
-    -> Gemini embeddings -> cosine search (NumPy) -> grounded streamed answer
-    with numbered citations and a source panel showing the retrieved passages.
+    files / links / images -> extract or describe -> chunk and embed
+    -> cosine search -> grounded answer with numbered citations and source panel.
 """
 
 from __future__ import annotations
 
 import hashlib
 import html
+import ipaddress
 import io
 import json
+import logging
+import mimetypes
 import os
 import re
+import socket
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
+import random
+from datetime import datetime, timezone
+from urllib.parse import urljoin, urlparse, urlunparse
 
 import numpy as np
 import streamlit as st
 
 APP_NAME = "SmartDoc"
-MODEL_PREFERENCE = (
-    "gemini-3.8-flash",
-    "gemini-2.5-flash",
-    "gemini-2.5-pro",
-    "gemini-2.5-flash-lite",
-)
+UNAVAILABLE_MESSAGE = "Folio is temporarily unavailable. Please try again later."
+MAX_QUESTIONS = 30
+MAX_FILES = 10
+MAX_FILE_BYTES = 15 * 1024 * 1024
+MAX_LINKS = 5
+MAX_LINK_BYTES = 5 * 1024 * 1024
+MAX_REDIRECTS = 3
+MAX_RETRIES = 4
+SUPPORTED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+logger = logging.getLogger(__name__)
 
 try:
     from pypdf import PdfReader
@@ -50,6 +55,22 @@ try:
     import docx  # python-docx
 except ImportError:
     docx = None
+try:
+    import requests
+except ImportError:
+    requests = None
+try:
+    import trafilatura
+except ImportError:
+    trafilatura = None
+try:
+    from bs4 import BeautifulSoup
+except ImportError:
+    BeautifulSoup = None
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    load_dotenv = None
 try:
     from google import genai
     from google.genai import types
@@ -378,14 +399,15 @@ def inject_css(theme_name: str) -> None:
 def init_state() -> None:
     defaults = {
         "theme": "Light",
-        "docs": {},          # doc_id -> {"name", "pages", "passages"}
-        "chunks": [],        # list of {"doc_id", "doc", "page", "text"}
-        "emb": None,         # np.ndarray (n, d), L2-normalised
-        "messages": [],      # {"role", "content", "sources"}
+        "docs": {},
+        "chunks": [],
+        "emb": None,
+        "messages": [],
         "uploader_key": 0,
-        "model_discovery": None,
-        "model_validation": None,
-        "smartdoc_api_key": get_api_key(),
+        "model_catalog": None,
+        "question_count": 0,
+        "retry_prompt": None,
+        "link_input_key": 0,
     }
     for k, v in defaults.items():
         st.session_state.setdefault(k, v)
@@ -395,11 +417,25 @@ def init_state() -> None:
 
 def get_api_key() -> str:
     try:
-        if "GEMINI_API_KEY" in st.secrets:
-            return st.secrets["GEMINI_API_KEY"]
+        secret = st.secrets.get("GEMINI_API_KEY")
+        if secret:
+            return str(secret).strip()
     except Exception:
         pass
-    return os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if key:
+        return key
+    if load_dotenv is not None:
+        load_dotenv(override=False)
+    return os.environ.get("GEMINI_API_KEY", "").strip()
+
+
+def log_missing_key_setup() -> None:
+    logger.error(
+        "SmartDoc has no server-side Gemini key. Admin setup: set "
+        "GEMINI_API_KEY in .streamlit/secrets.toml, a local .env file, or "
+        "Streamlit Cloud Secrets. Never enter a key in the visitor UI."
+    )
 
 
 @st.cache_resource(show_spinner=False)
@@ -407,70 +443,45 @@ def get_client(api_key: str):
     return genai.Client(api_key=api_key)
 
 
-def discover_gemini_models(api_key: str) -> tuple[list[str], str]:
-    """Return generation-capable Gemini model IDs from Google's Models API."""
-    url = "https://generativelanguage.googleapis.com/v1beta/models?" + urllib.parse.urlencode(
-        {"key": api_key}
-    )
-    request = urllib.request.Request(url, headers={"Accept": "application/json"})
-    try:
-        with urllib.request.urlopen(request, timeout=15) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
+def _model_value(item, *names):
+    dumped = {}
+    if hasattr(item, "model_dump"):
         try:
-            details = json.loads(exc.read().decode("utf-8"))
-            message = details.get("error", {}).get("message", "")
-        except Exception:
-            message = ""
-        if exc.code in (401, 403):
-            if "API key" in message or "API_KEY" in message:
-                return [], "The Gemini API key is invalid or has been restricted."
-            return [], "Gemini API access was denied. Check API key restrictions and enable the Gemini API."
-        if exc.code == 429:
-            return [], "The Gemini API quota was exceeded while listing models."
-        return [], f"Gemini Models API request failed (HTTP {exc.code})."
-    except urllib.error.URLError:
-        return [], "Could not reach the Gemini Models API. Check your network connection."
-    except TimeoutError:
-        return [], "The Gemini Models API timed out. Check your network connection."
+            dumped = item.model_dump(by_alias=True)
+        except TypeError:
+            dumped = item.model_dump()
+    for name in names:
+        if name in dumped and dumped[name] is not None:
+            return dumped[name]
+        value = getattr(item, name, None)
+        if value is not None:
+            return value
+    return None
 
-    models = []
-    for item in payload.get("models", []):
-        methods = item.get("supportedGenerationMethods") or item.get(
-            "supported_generation_methods"
+
+def discover_gemini_models(client) -> tuple[list[str], list[str]]:
+    """Discover generation and embedding models available to the server key."""
+    catalog = with_retry(lambda: list(client.models.list()))
+    generation, embeddings = [], []
+    for item in catalog:
+        name = _model_value(item, "name") or ""
+        model_id = str(name).rsplit("/", 1)[-1]
+        methods = _model_value(
+            item, "supportedGenerationMethods", "supported_generation_methods",
+            "supported_actions",
         ) or []
-        if "generateContent" not in methods:
-            continue
-        name = item.get("name", "")
-        model_id = name.rsplit("/", 1)[-1] if name else ""
-        if model_id and model_id not in models and model_id.startswith("gemini"):
-            models.append(model_id)
-
-    if not models:
-        return [], "No Gemini models supporting generateContent are available to this API key."
-
-    models.sort(key=lambda model_id: (
-        MODEL_PREFERENCE.index(model_id)
-        if model_id in MODEL_PREFERENCE
-        else len(MODEL_PREFERENCE),
-        model_id,
-    ))
-    return models, ""
+        methods = {str(method).lower() for method in methods}
+        if model_id and ("generatecontent" in methods or "generate_content" in methods):
+            generation.append(model_id)
+        if model_id and ("embedcontent" in methods or "embed_content" in methods):
+            embeddings.append(model_id)
+    return generation, embeddings
 
 
-def validate_gemini_model(client, model_id: str) -> str:
-    """Send one minimal request to confirm that a discovered model can generate text."""
-    try:
-        response = with_retry(lambda: client.models.generate_content(
-            model=model_id,
-            contents="Reply with exactly: OK",
-            config=types.GenerateContentConfig(temperature=0),
-        ))
-        if not (response.text or "").strip():
-            return "The Gemini model returned an empty response during validation."
-        return ""
-    except Exception as e:  # noqa: BLE001
-        return explain(e, model_id, "generation")
+def model_order(models: list[str], configured: str = "") -> list[str]:
+    preferred = [name.strip() for name in configured.split(",") if name.strip()]
+    ordered = [name for name in preferred if name in models]
+    return ordered + [name for name in models if name not in ordered]
 
 
 # --------------------------------------------------------------------------
@@ -528,15 +539,274 @@ def split_text(text: str, size: int, overlap: int):
     return chunks
 
 
-def with_retry(fn, tries: int = 3):
-    for i in range(tries):
+class LinkFetchError(Exception):
+    def __init__(self, reason: str, message: str, status_code=None,
+                 content_type: str = "", final_url: str = ""):
+        super().__init__(message)
+        self.reason = reason
+        self.status_code = status_code
+        self.content_type = content_type
+        self.final_url = final_url
+
+
+def canonical_url(value: str) -> str:
+    parsed = urlparse(value.strip())
+    return urlunparse((parsed.scheme.lower(), parsed.netloc.lower(), parsed.path or "/",
+                       "", parsed.query, ""))
+
+
+def validate_public_url(value: str) -> str:
+    try:
+        parsed = urlparse(value.strip())
+        port = parsed.port
+    except ValueError as exc:
+        raise LinkFetchError("address", "This address is not allowed.") from exc
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise LinkFetchError("address", "This address is not allowed.")
+    if parsed.username or parsed.password or (port is not None and port not in (80, 443)):
+        raise LinkFetchError("address", "This address is not allowed.")
+
+    host = parsed.hostname.rstrip(".").lower()
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        raise LinkFetchError("address", "This address is not allowed.")
+    try:
+        addresses = [ipaddress.ip_address(host)]
+    except ValueError:
         try:
-            return fn()
-        except Exception as e:  # noqa: BLE001
-            transient = any(k in str(e) for k in ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE"))
-            if i == tries - 1 or not transient:
+            addresses = [
+                ipaddress.ip_address(result[4][0].split("%", 1)[0])
+                for result in socket.getaddrinfo(host, port or (443 if parsed.scheme == "https" else 80),
+                                                 type=socket.SOCK_STREAM)
+            ]
+        except (OSError, ValueError) as exc:
+            raise LinkFetchError("address", "This address could not be verified.") from exc
+    if not addresses or any(not address.is_global for address in addresses):
+        raise LinkFetchError("address", "This address is not allowed.")
+    return value.strip()
+
+
+def sniff_image_type(data: bytes) -> str | None:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _read_http(url: str, max_bytes: int = MAX_LINK_BYTES):
+    if requests is None:
+        raise LinkFetchError("unavailable", "Link fetching is unavailable right now.")
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,text/plain,image/avif,image/webp,image/apng,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    current = validate_public_url(url)
+    redirects = 0
+    network_attempt = 0
+    while True:
+        try:
+            response = requests.get(current, headers=headers, timeout=15, stream=True,
+                                    allow_redirects=False)
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            if network_attempt < 1:
+                network_attempt += 1
+                continue
+            if isinstance(exc, requests.Timeout):
+                raise LinkFetchError("timeout", "The page took too long to respond.",
+                                     final_url=current) from exc
+            raise LinkFetchError("network", "The page could not be reached.",
+                                 final_url=current) from exc
+
+        if response.is_redirect or response.is_permanent_redirect:
+            location = response.headers.get("Location")
+            response.close()
+            if not location or redirects >= MAX_REDIRECTS:
+                raise LinkFetchError("redirect", "The page redirected too many times.",
+                                     status, response.headers.get("Content-Type", ""), current)
+            current = validate_public_url(urljoin(current, location))
+            redirects += 1
+            continue
+
+        status = response.status_code
+        if status in (403, 429):
+            final_type = response.headers.get("Content-Type", "")
+            response.close()
+            raise LinkFetchError("blocked", "This site blocked the page request.",
+                                 status, final_type, current)
+        if status >= 500 and network_attempt < 1:
+            response.close()
+            network_attempt += 1
+            continue
+        if status < 200 or status >= 300:
+            final_type = response.headers.get("Content-Type", "")
+            response.close()
+            raise LinkFetchError("http", f"The page returned HTTP {status}.",
+                                 status, final_type, current)
+
+        length = response.headers.get("Content-Length")
+        if length and length.isdigit() and int(length) > max_bytes:
+            final_type = response.headers.get("Content-Type", "")
+            response.close()
+            raise LinkFetchError("large", "The page exceeds the 5 MB limit.",
+                                 status, final_type, current)
+        body = bytearray()
+        try:
+            for block in response.iter_content(chunk_size=65536):
+                if block:
+                    body.extend(block)
+                    if len(body) > max_bytes:
+                        raise LinkFetchError("large", "The page exceeds the 5 MB limit.")
+        finally:
+            response.close()
+        return bytes(body), response.headers.get("Content-Type", ""), current, status
+
+
+def _extract_html(data: bytes) -> tuple[str, str]:
+    raw_html = data.decode("utf-8", errors="replace")
+    title = ""
+    text = ""
+    if trafilatura is not None:
+        text = trafilatura.extract(raw_html, include_comments=False, include_tables=True) or ""
+        try:
+            metadata = trafilatura.extract_metadata(raw_html)
+            title = (metadata.title or "").strip() if metadata else ""
+        except (AttributeError, TypeError, ValueError):
+            title = ""
+    if len(text.strip()) < 200 and BeautifulSoup is not None:
+        soup = BeautifulSoup(raw_html, "html.parser")
+        if not title and soup.title:
+            title = soup.title.get_text(" ", strip=True)
+        for node in soup(["script", "style", "nav", "footer", "header", "noscript", "svg"]):
+            node.decompose()
+        main = soup.find("main") or soup.find("article") or soup.body or soup
+        text = main.get_text("\n", strip=True)
+    if len(text.strip()) < 200 and BeautifulSoup is None:
+        cleaned = re.sub(r"(?is)<(script|style|nav|footer).*?>.*?</\1>", " ", raw_html)
+        text = html.unescape(re.sub(r"(?s)<[^>]+>", " ", cleaned))
+    return re.sub(r"\s+", " ", text).strip(), title
+
+
+def _github_readme_urls(url: str) -> list[str]:
+    parsed = urlparse(url)
+    if parsed.hostname not in ("github.com", "www.github.com"):
+        return []
+    parts = [part for part in parsed.path.strip("/").split("/") if part]
+    if len(parts) < 2:
+        return []
+    owner, repo = parts[0], parts[1].removesuffix(".git")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner) or not re.fullmatch(r"[A-Za-z0-9_.-]+", repo):
+        return []
+    return [
+        f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/README.md"
+        for branch in ("HEAD", "main", "master")
+    ]
+
+
+def fetch_page(url: str) -> dict:
+    """Fetch a public web page or supported image with SSRF and size guards."""
+    url = validate_public_url(url)
+    readme_urls = _github_readme_urls(url)
+    candidates = readme_urls or [url]
+    last_error = None
+    for candidate in candidates:
+        try:
+            data, content_type, final_url, status = _read_http(candidate)
+            break
+        except LinkFetchError as exc:
+            if not exc.final_url:
+                exc.final_url = candidate
+            last_error = exc
+            if not readme_urls or exc.status_code != 404:
                 raise
-            time.sleep(3 * (i + 1))
+    else:
+        raise last_error or LinkFetchError("http", "The page could not be read.")
+
+    declared_type = content_type.split(";", 1)[0].strip().lower()
+    image_type = sniff_image_type(data)
+    if image_type:
+        return {
+            "kind": "image", "content": data, "mime_type": image_type,
+            "title": urlparse(url).path.rsplit("/", 1)[-1] or urlparse(url).hostname,
+            "final_url": final_url, "content_type": content_type, "status": status,
+        }
+    if declared_type in SUPPORTED_IMAGE_TYPES:
+        raise LinkFetchError("unsupported", "The image format is not supported.",
+                             status, content_type, final_url)
+
+    is_html = declared_type in ("text/html", "application/xhtml+xml")
+    is_plain = declared_type == "text/plain"
+    if not is_html and not is_plain:
+        sample = data[:512].lstrip().lower()
+        is_html = sample.startswith((b"<!doctype html", b"<html", b"<?xml")) or b"<html" in sample
+        if not is_html:
+            try:
+                decoded = data.decode("utf-8")
+                is_plain = sum(ch.isprintable() or ch.isspace() for ch in decoded) / max(1, len(decoded)) > 0.9
+            except UnicodeDecodeError:
+                is_plain = False
+    if is_html:
+        text, title = _extract_html(data)
+    elif is_plain:
+        text, title = data.decode("utf-8", errors="replace").strip(), ""
+    else:
+        raise LinkFetchError("unsupported", "This page has an unsupported content type.",
+                             status, content_type, final_url)
+    if len(text) < 200:
+        raise LinkFetchError("unreadable", "No readable text was found on this page.",
+                             status, content_type, final_url)
+    if not title:
+        title = urlparse(url).hostname or "Web page"
+    if readme_urls:
+        title = f"{title} — GitHub README"
+    return {
+        "kind": "link", "text": text, "title": title, "final_url": final_url,
+        "content_type": content_type, "status": status,
+    }
+
+
+def with_retry(fn, tries: int = MAX_RETRIES):
+    retry_note = st.empty()
+    for attempt in range(tries):
+        try:
+            result = fn()
+            retry_note.empty()
+            return result
+        except Exception as exc:  # noqa: BLE001
+            if attempt == tries - 1 or not is_transient_error(exc):
+                retry_note.empty()
+                raise
+            retry_note.info("Service is busy, retrying...")
+            time.sleep(min(8.0, 0.75 * (2 ** attempt)) + random.uniform(0, 0.35))
+
+
+def is_transient_error(exc: Exception) -> bool:
+    status = getattr(exc, "status_code", None)
+    response = getattr(exc, "response", None)
+    if status is None and response is not None:
+        status = getattr(response, "status_code", None)
+    if status is None:
+        status = getattr(exc, "code", None)
+    if status in (429, 500, 503):
+        return True
+    if status in (400, 401, 403):
+        return False
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return True
+    if requests is not None and isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+        return True
+    text = str(exc).lower()
+    if any(token in text for token in (" 400", " 401", " 403", "invalid_argument", "permission_denied")):
+        return False
+    return any(token in text for token in (
+        "429", "500", "503", "resource_exhausted", "unavailable", "timeout",
+        "timed out", "connection reset", "connection refused", "network",
+    ))
 
 
 def embed(client, model: str, texts, task: str) -> np.ndarray:
@@ -552,45 +822,163 @@ def embed(client, model: str, texts, task: str) -> np.ndarray:
     return arr
 
 
+def _index_source(client, cfg, doc_id: str, name: str, pages, kind: str,
+                  url: str | None = None, image_data: bytes | None = None,
+                  mime_type: str | None = None) -> int:
+    new = [
+        {"doc_id": doc_id, "doc": name, "page": page, "text": passage,
+         "kind": kind, "url": url}
+        for page, text in pages
+        for passage in split_text(text, cfg["chunk"], cfg["overlap"])
+    ]
+    if not new:
+        raise ValueError("No readable text was found in this source.")
+    vecs = embed(client, cfg["embed_model"], [chunk["text"] for chunk in new],
+                 "RETRIEVAL_DOCUMENT")
+    current = st.session_state.emb
+    if current is not None and current.shape[1] != vecs.shape[1]:
+        raise ValueError("The embedding model changed. Remove existing sources, then add them again.")
+    st.session_state.emb = vecs if current is None else np.vstack([current, vecs])
+    st.session_state.chunks.extend(new)
+    st.session_state.docs[doc_id] = {
+        "name": name, "pages": len(pages), "passages": len(new), "kind": kind,
+        "url": url, "image_data": image_data, "mime_type": mime_type,
+        "created_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+    }
+    return len(new)
+
+
+def _image_mime(name: str, data: bytes) -> str | None:
+    detected = sniff_image_type(data)
+    if detected in {"image/jpeg", "image/png", "image/webp"}:
+        return detected
+    guessed, _ = mimetypes.guess_type(name)
+    return guessed if guessed in {"image/jpeg", "image/png", "image/webp"} else None
+
+
 def ingest(client, files, cfg) -> None:
+    current_files = sum(
+        1 for item in st.session_state.docs.values()
+        if item.get("kind") == "document" or (item.get("kind") == "image" and not item.get("url"))
+    )
+    if current_files + len(files) > MAX_FILES:
+        st.error(f"You can add up to {MAX_FILES} files in this session.")
+        return
     with st.status("Indexing documents", expanded=True) as status:
         for f in files:
             data = f.getvalue()
+            if len(data) > MAX_FILE_BYTES:
+                st.error(f"{f.name}: files must be 15 MB or smaller.")
+                continue
             doc_id = hashlib.sha1(data).hexdigest()[:12]
             if doc_id in st.session_state.docs:
                 st.write(f"{f.name}: already in the library")
                 continue
-            st.write(f"Reading {f.name}")
+            mime_type = _image_mime(f.name, data)
+            if mime_type:
+                st.write(f"Describing {f.name}")
+                try:
+                    description, _, _ = generate_with_fallback(
+                        client, cfg,
+                        "Describe this image in detail: identify visible objects, colors, "
+                        "brand/model if visible, all readable text (OCR), and notable details.",
+                        images=[(data, mime_type)],
+                    )
+                    count = _index_source(
+                        client, cfg, doc_id, f.name, [(None, description)], "image",
+                        image_data=data, mime_type=mime_type,
+                    )
+                    st.write(f"Added {f.name} with {count} passages")
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("Could not index uploaded image")
+                    st.error(f"{f.name}: the image could not be indexed right now.")
+                continue
+            if f.name.lower().rsplit(".", 1)[-1] not in ("pdf", "docx", "txt", "md"):
+                st.error(f"{f.name}: use PDF, DOCX, TXT, Markdown, PNG, JPG, JPEG, or WEBP.")
+                continue
             try:
                 pages = extract_pages(f.name, data)
-            except Exception as e:  # noqa: BLE001
-                st.error(f"{f.name}: PDF/DOCX text extraction failed: {e}")
+                count = _index_source(client, cfg, doc_id, f.name, pages, "document")
+                st.write(f"Added {f.name} with {count} passages")
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Could not index uploaded document")
+                st.error(f"{f.name}: the document could not be indexed. Check that it is readable.")
                 continue
-            new = [
-                {"doc_id": doc_id, "doc": f.name, "page": page, "text": t}
-                for page, text in pages
-                for t in split_text(text, cfg["chunk"], cfg["overlap"])
-            ]
-            if not new:
-                st.error(f"{f.name}: no extractable text was found. Scanned PDFs need OCR before indexing.")
-                continue
-            st.write(f"Embedding {len(new)} passages from {f.name}")
-            try:
-                vecs = embed(client, cfg["embed_model"], [c["text"] for c in new], "RETRIEVAL_DOCUMENT")
-            except Exception as e:  # noqa: BLE001
-                status.update(label="Indexing failed", state="error")
-                st.error(explain(e, cfg["embed_model"], "embedding"))
-                return
-            emb = st.session_state.emb
-            if emb is not None and emb.shape[1] != vecs.shape[1]:
-                status.update(label="Indexing failed", state="error")
-                st.error("The embedding model changed. Remove existing documents, then add them again.")
-                return
-            st.session_state.emb = vecs if emb is None else np.vstack([emb, vecs])
-            st.session_state.chunks.extend(new)
-            st.session_state.docs[doc_id] = {"name": f.name, "pages": len(pages), "passages": len(new)}
         status.update(label="Library updated", state="complete", expanded=False)
     st.session_state.uploader_key += 1
+
+
+def add_link(client, cfg, url: str) -> tuple[bool, str]:
+    try:
+        url = validate_public_url(url)
+        canonical = canonical_url(url)
+        for entry in st.session_state.docs.values():
+            if entry.get("url") and canonical_url(entry["url"]) == canonical:
+                return False, "This URL is already in the library."
+        link_count = sum(1 for entry in st.session_state.docs.values() if entry.get("url"))
+        if link_count >= MAX_LINKS:
+            return False, f"You can add up to {MAX_LINKS} links in this session."
+
+        page = None
+        try:
+            page = fetch_page(url)
+        except LinkFetchError as exc:
+            if exc.reason not in ("blocked", "unreadable"):
+                raise
+            logger.info("Using Gemini URL context after page fetch reason: %s", exc.reason)
+            try:
+                extracted, _, _ = generate_with_fallback(
+                    client, cfg,
+                    f"Read and summarize the important factual content from this URL. "
+                    f"Return plain text suitable for search indexing, with a useful page title.\n\n{url}",
+                    url_context=True,
+                )
+            except Exception as context_error:  # noqa: BLE001
+                raise exc from context_error
+            if len(extracted.strip()) < 50:
+                raise exc
+            page = {
+                "kind": "link", "text": extracted, "title": urlparse(url).hostname or "Web page",
+                "final_url": url, "content_type": "Gemini URL context",
+            }
+
+        if page["kind"] == "image":
+            description, _, _ = generate_with_fallback(
+                client, cfg,
+                "Describe this image in detail: identify visible objects, colors, brand/model "
+                "if visible, all readable text (OCR), and notable details.",
+                images=[(page["content"], page["mime_type"])],
+            )
+            kind = "image"
+            pages = [(None, description)]
+            image_data = page["content"]
+            mime_type = page["mime_type"]
+        else:
+            kind = "link"
+            pages = [(None, page["text"])]
+            image_data = None
+            mime_type = None
+        title = page["title"] or (urlparse(url).hostname or "Web page")
+        doc_id = hashlib.sha1(canonical.encode("utf-8")).hexdigest()[:12]
+        count = _index_source(
+            client, cfg, doc_id, title, pages, kind, url=url,
+            image_data=image_data, mime_type=mime_type,
+        )
+        return True, f"Added **{title}** with {count} passages."
+    except LinkFetchError as exc:
+        logger.exception("Could not add link")
+        friendly = {
+            "address": "This address is not allowed.",
+            "timeout": "The page took too long to respond.",
+            "large": "This page or image exceeds the 5 MB limit.",
+            "unsupported": "This page has an unsupported content type.",
+            "unreadable": "No readable text was found. The page may require JavaScript or a login.",
+            "blocked": "This site blocked the page request, and web access could not read it.",
+        }
+        return False, friendly.get(exc.reason, "The page could not be read right now.")
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not index link")
+        return False, "The page could not be indexed right now. Please try again."
 
 
 def remove_doc(doc_id: str) -> None:
@@ -607,40 +995,76 @@ def remove_doc(doc_id: str) -> None:
 # --------------------------------------------------------------------------
 
 SYSTEM_PROMPT = (
-    "You answer questions using only the numbered context passages provided. "
-    "Cite the passages you rely on with their numbers in square brackets, for example [1] or [2][3]. "
-    "If the passages do not contain the answer, say so plainly and do not guess. "
+    "Answer using the supplied numbered context passages and any enabled grounding tools. "
+    "Cite context passages with their numbers in square brackets, such as [1] or [2][3]. "
+    "Do not invent facts or citations. If the available sources do not answer the question, say so. "
     "Write clearly and concisely. Use short paragraphs or lists when they help."
 )
 
 
 def explain(e: Exception, model: str = "", operation: str = "") -> str:
-    m = str(e)
-    if "API_KEY_INVALID" in m or "INVALID_ARGUMENT" in m and "API key" in m:
-        return "The Gemini API key is invalid. Check the key in the sidebar and try again."
-    if "API key" in m or "PERMISSION_DENIED" in m:
-        return "Gemini API access was denied. Check the API key restrictions and enable Gemini API access."
-    if "403" in m:
-        return "Gemini API access is forbidden. Verify API key restrictions and project API enablement."
-    if "401" in m:
-        return "The Gemini API key was rejected. Check the key in the sidebar and try again."
-    if "429" in m or "RESOURCE_EXHAUSTED" in m:
-        return "The rate or quota limit was reached. Wait a minute and retry, or choose a model with a higher quota."
-    if "Failed to connect" in m or "Connection" in m or "URLError" in m:
-        return "Could not connect to the Gemini API. Check your network connection."
-    if "UNSUPPORTED" in m or "generateContent" in m:
-        return f"The selected model '{model}' does not support generateContent for this API key."
-    if "404" in m or "NOT_FOUND" in m:
-        if model:
-            return (
-                f"The selected model '{model}' was not found or is unavailable to this API key "
-                "even though it was selected. Refresh the available models and choose another model."
+    if is_transient_error(e):
+        return "The AI service is busy right now. Please try again in a moment."
+    status = getattr(e, "status_code", None)
+    if status is None:
+        status = getattr(e, "code", None)
+    if status in (401, 403):
+        return "SmartDoc is temporarily unavailable. Please try again later."
+    if operation == "web":
+        return "Web search is unavailable right now. I couldn't find an answer in the available sources."
+    return "I couldn't complete that request right now. Please try again."
+
+
+def generate_with_fallback(client, cfg, contents, google_search: bool = False,
+                           url_context: bool = False, images=None, temperature: float | None = None):
+    models = cfg.get("models") or []
+    if not models:
+        raise RuntimeError("No generation-capable model is available.")
+    parts = [contents]
+    for data, mime_type in images or []:
+        parts.append(types.Part.from_bytes(data=data, mime_type=mime_type))
+    tools = []
+    if google_search:
+        tools.append(types.Tool(google_search=types.GoogleSearch()))
+    if url_context:
+        tools.append(types.Tool(url_context=types.UrlContext()))
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM_PROMPT,
+        temperature=cfg.get("temperature", 0.2) if temperature is None else temperature,
+        tools=tools or None,
+    )
+    last_error = None
+    for index, model in enumerate(models):
+        try:
+            response = with_retry(lambda m=model: client.models.generate_content(
+                model=m, contents=parts, config=config
+            ))
+            text = (getattr(response, "text", None) or "").strip()
+            if not text:
+                raise RuntimeError("Gemini returned an empty response.")
+            if index:
+                logger.warning("Gemini request succeeded with a fallback model.")
+            return text, model, response
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            status = getattr(exc, "status_code", None)
+            if status is None:
+                status = getattr(exc, "code", None)
+            if status in (401, 403):
+                raise
+            text = str(exc).lower()
+            compatible_fallback = (
+                "unsupported" in text or "not supported" in text or "tool" in text
+                or "not found" in text or "404" in text
             )
-        return "The requested model or resource was not found. Check the model IDs under Settings."
-    return f"The request failed: {m[:300]}"
+            if index == len(models) - 1 or (not is_transient_error(exc) and not compatible_fallback):
+                raise
+            logger.warning("A Gemini model was unavailable for this request; trying fallback %d.",
+                           index + 1)
+    raise last_error or RuntimeError("No Gemini model completed the request.")
 
 
-def condense(client, model: str, history, question: str) -> str:
+def condense(client, cfg, history, question: str) -> str:
     """Turn a follow-up into a standalone search query."""
     if not history:
         return question
@@ -651,35 +1075,87 @@ def condense(client, model: str, history, question: str) -> str:
         f"Conversation:\n{convo}\n\nFinal question: {question}\n\nStandalone query:"
     )
     try:
-        r = with_retry(lambda: client.models.generate_content(
-            model=model, contents=prompt,
-            config=types.GenerateContentConfig(temperature=0)))
-        return (r.text or question).strip() or question
+        rewritten, _, _ = generate_with_fallback(client, cfg, prompt, temperature=0)
+        return rewritten
     except Exception:  # noqa: BLE001
+        logger.exception("Could not rewrite follow-up question")
+        st.warning("I couldn't rewrite the follow-up, so I'll search using your original question.")
         return question
 
 
 def retrieve(client, cfg, query: str):
+    if st.session_state.emb is None or not st.session_state.chunks:
+        return []
     q = embed(client, cfg["embed_model"], [query], "RETRIEVAL_QUERY")[0]
     sims = st.session_state.emb @ q
     order = np.argsort(-sims)[: cfg["top_k"]]
     return [(int(i), float(sims[i])) for i in order if sims[i] >= cfg["min_score"]]
 
 
-def stream_answer(client, cfg, question: str, passages, history):
+def _grounding_chunks(response):
+    candidates = getattr(response, "candidates", None) or []
+    if not candidates:
+        return [], []
+    metadata = getattr(candidates[0], "grounding_metadata", None)
+    chunks = getattr(metadata, "grounding_chunks", None) or []
+    supports = getattr(metadata, "grounding_supports", None) or []
+    sources = []
+    for chunk in chunks:
+        web = getattr(chunk, "web", None)
+        url = getattr(web, "uri", None) if web else None
+        title = getattr(web, "title", None) if web else None
+        if url and not any(existing["url"] == url for existing in sources):
+            sources.append({"kind": "web", "doc": title or urlparse(url).hostname or "Web",
+                            "url": url, "text": title or url})
+    return sources, supports
+
+
+def add_grounding_citations(answer: str, response, base_number: int):
+    web_sources, supports = _grounding_chunks(response)
+    for offset, source in enumerate(web_sources, 1):
+        source["n"] = base_number + offset
+    insertions = {}
+    for support in supports:
+        segment = getattr(support, "segment", None)
+        end = getattr(segment, "end_index", None) if segment else None
+        chunk_indices = getattr(support, "grounding_chunk_indices", None) or []
+        marks = []
+        for index in chunk_indices:
+            if isinstance(index, int) and 0 <= index < len(web_sources):
+                marks.append(f"[{web_sources[index]['n']}]")
+        if end is not None and marks:
+            insertions.setdefault(int(end), set()).update(marks)
+    if insertions:
+        for end in sorted(insertions, reverse=True):
+            answer = answer[:end] + " " + " ".join(sorted(insertions[end])) + answer[end:]
+    elif web_sources:
+        answer += " " + " ".join(f"[{source['n']}]" for source in web_sources)
+    return answer, web_sources
+
+
+def answer_chunks(answer: str):
+    for token in re.findall(r"\S+\s*", answer):
+        yield token
+
+
+def stream_answer(client, cfg, question: str, passages, history, include_web: bool,
+                  images=None, url_context: bool = False):
     ctx = "\n\n".join(
-        f"[{n}] ({c['doc']}{', page ' + str(c['page']) if c['page'] else ''})\n{c['text']}"
+        f"[{n}] ({c.get('kind', 'document').title()}: {c['doc']}"
+        f"{', page ' + str(c['page']) if c.get('page') else ''})\n{c['text']}"
         for n, c in enumerate(passages, 1)
     )
     convo = "\n".join(f"{m['role']}: {m['content'][:800]}" for m in history[-6:]) or "(none)"
-    contents = f"Context passages:\n{ctx}\n\nConversation so far:\n{convo}\n\nQuestion: {question}"
-    stream = client.models.generate_content_stream(
-        model=cfg["model"], contents=contents,
-        config=types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT, temperature=cfg["temperature"]),
+    contents = (
+        f"Context passages:\n{ctx or '(none)'}\n\nConversation so far:\n{convo}\n\n"
+        f"Question: {question}\nAnswer using the numbered sources and enabled tools."
     )
-    for part in stream:
-        if part.text:
-            yield part.text
+    answer, model, response = generate_with_fallback(
+        client, cfg, contents, google_search=include_web, url_context=url_context, images=images,
+    )
+    sources, _ = _grounding_chunks(response)
+    answer, web_sources = add_grounding_citations(answer, response, len(passages))
+    return answer, model, web_sources, answer_chunks(answer)
 
 
 # --------------------------------------------------------------------------
@@ -691,17 +1167,50 @@ def render_sources(sources) -> None:
         return
     with st.expander(f"Sources ({len(sources)})"):
         for s in sources:
-            pct = int(round(max(0.0, min(1.0, s["score"])) * 100))
-            loc = html.escape(s["doc"]) + (f", page {s['page']}" if s["page"] else "")
-            body = html.escape(s["text"][:700].replace("\n", " "))
-            more = "..." if len(s["text"]) > 700 else ""
+            kind = s.get("kind", "document").title()
+            loc = html.escape(s.get("doc", "Source"))
+            if s.get("page"):
+                loc += f", page {s['page']}"
+            score = s.get("score")
+            score_markup = ""
+            bar_markup = ""
+            if score is not None:
+                pct = int(round(max(0.0, min(1.0, score)) * 100))
+                score_markup = f'<span class="src-score">{pct}% match</span>'
+                bar_markup = f'<div class="src-bar"><div style="width:{pct}%"></div></div>'
+            body_text = s.get("text", "")
+            body = html.escape(body_text[:700].replace("\n", " "))
+            more = "..." if len(body_text) > 700 else ""
             st.markdown(
                 f'<div class="src-card"><div class="src-top"><span class="src-id">{s["n"]}</span>'
-                f'<span class="src-name">{loc}</span><span class="src-score">{pct}% match</span></div>'
-                f'<div class="src-bar"><div style="width:{pct}%"></div></div>'
+                f'<span class="src-name">{kind}: {loc}</span>{score_markup}</div>'
+                f'{bar_markup}'
                 f'<div class="src-text">{body}{more}</div></div>',
                 unsafe_allow_html=True,
             )
+            if s.get("image_data"):
+                st.image(s["image_data"], caption=s.get("doc", "Image source"),
+                         alt=s.get("doc", "Indexed image"))
+            if s.get("url"):
+                st.link_button("Open source", s["url"], icon=":material/open_in_new:")
+
+
+def exportable_message(message: dict) -> dict:
+    sources = []
+    for source in message.get("sources", []):
+        sources.append({
+            "number": source.get("n"),
+            "type": source.get("kind", "document").title(),
+            "title": source.get("doc", ""),
+            "url": source.get("url"),
+            "page": source.get("page"),
+            "description": source.get("text", ""),
+        })
+    return {
+        "role": message["role"],
+        "content": message["content"],
+        "sources": sources,
+    }
 
 
 def transcript_markdown() -> str:
@@ -712,13 +1221,38 @@ def transcript_markdown() -> str:
         if m.get("sources"):
             lines.append("Sources:")
             for s in m["sources"]:
-                loc = s["doc"] + (f", page {s['page']}" if s["page"] else "")
-                lines.append(f"- [{s['n']}] {loc}")
+                kind = s.get("kind", "document").title()
+                loc = s.get("doc", "Source") + (f", page {s['page']}" if s.get("page") else "")
+                if s.get("url"):
+                    loc = f"[{loc}]({s['url']})"
+                lines.append(f"- [{s['n']}] **{kind}:** {loc}")
+                if kind == "Image":
+                    lines.append(f"  - Description: {s.get('text', '')}")
             lines.append("")
     return "\n".join(lines)
 
 
-def sidebar() -> dict:
+def transcript_json() -> str:
+    payload = {
+        "app": APP_NAME,
+        "messages": [exportable_message(message) for message in st.session_state.messages],
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def sidebar(generation_models: list[str], embedding_models: list[str], model_error: str) -> dict:
+    models = model_order(
+        generation_models,
+        ",".join(filter(None, (os.environ.get("GEMINI_MODEL", ""),
+                               os.environ.get("GEMINI_FALLBACK_MODELS", "")))),
+    )
+    embedding_preference = os.environ.get("GEMINI_EMBEDDING_MODEL", "")
+    embed_models = model_order(embedding_models, embedding_preference)
+    if model_error:
+        logger.error("Gemini model discovery failed: %s", model_error)
+    model = models[0] if models else ""
+    embed_model = embed_models[0] if embed_models else ""
+
     with st.sidebar:
         st.markdown(
             '<div class="fo-brand-lockup"><span class="fo-mark">S</span><div>'
@@ -728,88 +1262,17 @@ def sidebar() -> dict:
             unsafe_allow_html=True,
         )
 
-        # Connection
-        st.markdown('<div class="fo-side-title">API connection</div>', unsafe_allow_html=True)
-        key = st.text_input(
-            "Gemini API key",
-            type="password",
-            key="smartdoc_api_key",
-            placeholder="Paste your Gemini API key",
-            help="Paste a Google Gemini API key. It stays masked and is used only for this session.",
-        ).strip()
-
-        st.markdown('<div class="fo-side-title">Engine &amp; model settings</div>', unsafe_allow_html=True)
-        available_models = []
-        discovery_error = ""
-        if key:
-            key_fingerprint = hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
-            discovery = st.session_state.model_discovery
-            if not discovery or discovery.get("fingerprint") != key_fingerprint:
-                available_models, discovery_error = discover_gemini_models(key)
-                st.session_state.model_discovery = {
-                    "fingerprint": key_fingerprint,
-                    "models": available_models,
-                    "error": discovery_error,
-                }
-            else:
-                available_models = discovery["models"]
-                discovery_error = discovery["error"]
-        else:
-            discovery_error = "Enter a Gemini API key to validate available models."
-
-        if discovery_error:
-            st.error(discovery_error)
-        elif available_models:
-            st.success("Gemini API connected.")
-
-        model_options = available_models + (["Custom model ID"] if available_models else [])
-        stale_model = st.session_state.get("smartdoc_model_choice")
-        if stale_model not in model_options:
-            st.session_state.pop("smartdoc_model_choice", None)
-
-        if model_options:
-            model_choice = st.selectbox(
-                "Answer model",
-                options=model_options,
-                index=0,
-                key="smartdoc_model_choice",
-                help="Models are listed only when the Gemini Models API confirms generateContent support.",
-            )
-            if model_choice == "Custom model ID":
-                model = st.text_input(
-                    "Custom model ID",
-                    placeholder="Enter an exact model ID confirmed by the Models API",
-                    key="smartdoc_custom_model",
-                ).strip()
-            else:
-                model = model_choice
-        else:
-            model = ""
-
-        model_validation_error = ""
-        if key and model:
-            if model != "Custom model ID":
-                validation_fingerprint = hashlib.sha1(
-                    f"{key}|{model}".encode("utf-8")
-                ).hexdigest()[:16]
-                validation = st.session_state.model_validation
-                if not validation or validation.get("fingerprint") != validation_fingerprint:
-                    model_validation_error = validate_gemini_model(get_client(key), model)
-                    st.session_state.model_validation = {
-                        "fingerprint": validation_fingerprint,
-                        "error": model_validation_error,
-                    }
-                else:
-                    model_validation_error = validation["error"]
-            if model_validation_error:
-                st.error(model_validation_error)
-            else:
-                st.caption("Selected model is verified for text generation.")
+        st.markdown('<div class="fo-side-title">Search settings</div>', unsafe_allow_html=True)
+        search_web = st.toggle("Search the web", value=True, key="smartdoc_search_web")
+        search_mode = st.selectbox(
+            "Search mode",
+            ["Documents first, web as fallback", "Documents + web", "Documents only"],
+            index=0,
+            key="smartdoc_search_mode",
+        )
 
         # Advanced settings
         with st.expander("Advanced settings", icon=":material/tune:"):
-            embed_model = st.text_input("Embedding model", value="gemini-embedding-001",
-                                        key="smartdoc_embed_model")
             top_k = st.slider("Passages per answer", 1, 12, 5,
                               key="smartdoc_top_k")
             min_score = st.slider("Minimum match", 0.0, 0.8, 0.30, 0.05,
@@ -829,32 +1292,59 @@ def sidebar() -> dict:
                                      key="smartdoc_show_sources")
 
         cfg = {
-            "key": key, "model": model.strip(), "embed_model": embed_model.strip(),
+            "model": model, "models": models, "embed_model": embed_model,
             "top_k": top_k, "min_score": min_score, "temperature": temperature,
             "chunk": chunk, "overlap": min(overlap, chunk // 2),
             "followups": followups, "show_sources": show_sources,
-            "model_validation_error": model_validation_error,
+            "search_web": search_web, "search_mode": search_mode,
         }
 
         # Library
         st.markdown('<div class="fo-side-title">Document library</div>', unsafe_allow_html=True)
         files = st.file_uploader(
-            "Add documents", type=["pdf", "docx", "txt", "md"], accept_multiple_files=True,
+            "Add files", type=["pdf", "docx", "txt", "md", "png", "jpg", "jpeg", "webp"],
+            accept_multiple_files=True,
             key=f"uploader_{st.session_state.uploader_key}", label_visibility="collapsed",
         )
+        file_count = sum(
+            1 for item in st.session_state.docs.values()
+            if item.get("kind") == "document" or (item.get("kind") == "image" and not item.get("url"))
+        )
         if st.button("Add to library", type="primary", icon=":material/upload_file:",
-                     disabled=not files or not key):
-            ingest(get_client(key), files, cfg)
+                     disabled=not files or file_count >= MAX_FILES):
+            ingest(get_client(get_api_key()), files, cfg)
             st.rerun()
-        if files and not key:
-            st.caption("Enter an API key to index documents.")
+
+        with st.form(f"add_link_form_{st.session_state.link_input_key}"):
+            link_url = st.text_input("Page or image URL", placeholder="https://example.com/page")
+            add_link_clicked = st.form_submit_button(
+                "Add a link", type="primary", icon=":material/add_link:"
+            )
+        if add_link_clicked:
+            added, message = add_link(get_client(get_api_key()), cfg, link_url)
+            if added:
+                st.success(message)
+            else:
+                st.error(message)
 
         for doc_id, d in list(st.session_state.docs.items()):
-            pages = f"{d['pages']} pages, " if d["pages"] > 1 else ""
-            st.markdown(f'<div class="fo-doc"><b>{html.escape(d["name"])}</b>'
-                        f'<span>{pages}{d["passages"]} passages</span></div>', unsafe_allow_html=True)
+            if d.get("image_data"):
+                st.image(d["image_data"], caption=d["name"], alt=f"Thumbnail for {d['name']}",
+                         width=110)
+            kind = d.get("kind", "document").title()
+            pages = f"{d['pages']} pages, " if d.get("pages", 0) > 1 else ""
+            st.markdown(
+                f'<div class="fo-doc"><b>{html.escape(kind)}: {html.escape(d["name"])}</b>'
+                f'<span>{pages}{d["passages"]} passages · indexed {html.escape(d["created_at"])}</span></div>',
+                unsafe_allow_html=True,
+            )
+            if d.get("url"):
+                st.caption(d["url"])
             st.button("Remove", key=f"rm_{doc_id}", on_click=remove_doc, args=(doc_id,),
                       icon=":material/delete:")
+        st.caption(f"Questions used: {st.session_state.question_count}/{MAX_QUESTIONS}")
+        if not models or not embed_model:
+            st.caption("Search is temporarily unavailable.")
 
         # Conversation and appearance
         st.markdown('<div class="fo-side-title">Conversation</div>', unsafe_allow_html=True)
@@ -862,8 +1352,12 @@ def sidebar() -> dict:
             st.download_button("Export as Markdown", transcript_markdown(),
                                file_name="smartdoc-conversation.md", mime="text/markdown",
                                icon=":material/download:")
+            st.download_button("Export as JSON", transcript_json(),
+                               file_name="smartdoc-conversation.json", mime="application/json",
+                               icon=":material/data_object:")
             if st.button("Clear conversation", icon=":material/restart_alt:"):
                 st.session_state.messages = []
+                st.session_state.question_count = 0
                 st.rerun()
         else:
             st.caption("No messages yet.")
@@ -872,6 +1366,7 @@ def sidebar() -> dict:
         st.segmented_control(
             "Theme", list(THEMES), key="theme", label_visibility="collapsed"
         )
+    cfg["current_model"] = models[0] if models else ""
     return cfg
 
 
@@ -895,16 +1390,15 @@ def header(cfg: dict) -> None:
 
 def empty_state() -> None:
     st.markdown(
-        '<div class="fo-empty"><h3>Add documents to start asking questions</h3>'
-        f'<p>Upload files from the sidebar, then choose Add to library. {APP_NAME} extracts and indexes '
-        'their text so you can search passages and get answers grounded in your documents.</p>'
-        '<ul><li>Supported formats: PDF, DOCX, TXT and Markdown</li>'
+        '<div class="fo-empty"><h3>Search your sources or the web</h3>'
+        f'<p>Add files or page links from the sidebar, or ask a question to search the web with {APP_NAME}.</p>'
+        '<ul><li>Supported files: PDF, DOCX, TXT, Markdown, PNG, JPG, JPEG and WEBP</li>'
         '<li>Scanned PDFs need text recognition before they can be searched</li>'
-        '<li>The library lasts for the current browser session</li></ul>'
+        '<li>Your library lasts for the current browser session</li></ul>'
         '<div class="fo-features">'
-        '<div class="fo-feature"><b>Document search</b><span>Find relevant passages using semantic embeddings.</span></div>'
+        '<div class="fo-feature"><b>Source search</b><span>Find relevant passages across files, links and images.</span></div>'
         '<div class="fo-feature"><b>Live answers</b><span>Watch answers stream as they are generated.</span></div>'
-        '<div class="fo-feature"><b>Source citations</b><span>Review the passages used to ground each answer.</span></div>'
+        '<div class="fo-feature"><b>Citations</b><span>Review numbered references and export conversations.</span></div>'
         '</div></div>',
         unsafe_allow_html=True,
     )
@@ -915,6 +1409,19 @@ SUGGESTIONS = [
     "List the key terms and their definitions",
     "What conclusions or recommendations are given?",
 ]
+
+
+def _prompt_url(prompt: str) -> str | None:
+    match = re.search(r"https?://[^\s<>\"]+", prompt, flags=re.IGNORECASE)
+    return match.group(0).rstrip(".,);!?]") if match else None
+
+
+def _asks_for_unindexed_link(prompt: str) -> bool:
+    return bool(re.search(r"\b(?:the|this|that)\s+link\b", prompt, flags=re.IGNORECASE))
+
+
+def queue_regeneration(prompt: str) -> None:
+    st.session_state.retry_prompt = prompt
 
 
 # --------------------------------------------------------------------------
@@ -929,36 +1436,53 @@ def main() -> None:
         initial_sidebar_state="expanded",
     )
     init_state()
-    inject_css(st.session_state.theme)
-
-    if genai is None:
-        st.error("The google-genai package is missing. Run: pip install google-genai")
+    api_key = get_api_key()
+    if not api_key:
+        log_missing_key_setup()
+        st.info(UNAVAILABLE_MESSAGE)
+        st.stop()
+    if genai is None or types is None:
+        logger.error("The google-genai SDK is unavailable.")
+        st.info(UNAVAILABLE_MESSAGE)
         st.stop()
 
-    cfg = sidebar()
-    header(cfg)
+    inject_css(st.session_state.theme)
+    client = get_client(api_key)
+    model_error = ""
+    catalog = st.session_state.model_catalog
+    if catalog is None:
+        try:
+            generation_models, embedding_models = discover_gemini_models(client)
+            catalog = {"generation": generation_models, "embedding": embedding_models}
+            st.session_state.model_catalog = catalog
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Could not discover Gemini models")
+            model_error = explain(exc, operation="model discovery")
+            catalog = {"generation": [], "embedding": []}
 
-    ready = (
-        bool(st.session_state.docs)
-        and bool(cfg["key"])
-        and bool(cfg["model"])
-        and not cfg["model_validation_error"]
-    )
+    cfg = sidebar(catalog["generation"], catalog["embedding"], model_error)
+    header(cfg)
+    ready = bool(cfg["models"]) and bool(cfg["embed_model"])
     if not st.session_state.docs:
         empty_state()
-    elif not cfg["key"]:
-        st.warning("Enter a Gemini API key in the sidebar to ask questions.")
-    elif not cfg["model"]:
-        st.warning("Enter a Gemini model ID in Settings to ask questions.")
-    elif cfg["model_validation_error"]:
-        st.warning("Resolve the selected Gemini model validation error before asking questions.")
+    if model_error or not ready:
+        st.info("SmartDoc search is temporarily unavailable. Please try again later.")
 
     for m in st.session_state.messages:
         avatar = ":material/person:" if m["role"] == "user" else ":material/menu_book:"
         with st.chat_message(m["role"], avatar=avatar):
             st.markdown(m["content"])
-            if m["role"] == "assistant" and cfg["show_sources"]:
-                render_sources(m.get("sources"))
+            if m["role"] == "assistant":
+                if m.get("answered_from"):
+                    st.caption(f"Answered from: {m['answered_from']}")
+                if cfg["show_sources"]:
+                    render_sources(m.get("sources"))
+                if m.get("retryable"):
+                    st.button(
+                        "Regenerate", key=f"regenerate_{m.get('question_id', 'last')}",
+                        icon=":material/refresh:",
+                        on_click=queue_regeneration, args=(m.get("question", ""),),
+                    )
 
     queued = None
     if ready and not st.session_state.messages:
@@ -969,64 +1493,166 @@ def main() -> None:
                 queued = text
 
     typed = st.chat_input(
-        "Ask a question about your documents",
+        "Ask about your sources or the web",
         key="smartdoc_chat_input",
         submit_mode="disable",
     )
-    prompt = queued or typed
+    retry_prompt = st.session_state.get("retry_prompt")
+    is_retry = retry_prompt is not None
+    if is_retry:
+        del st.session_state["retry_prompt"]
+    prompt = retry_prompt or queued or typed
     if not prompt:
         return
-    if not st.session_state.docs:
-        st.warning("Upload and add at least one document before asking a question.")
+    if not ready:
+        st.info("SmartDoc search is temporarily unavailable. Please try again later.")
         return
-    if not cfg["key"]:
-        st.warning("Enter a Gemini API key in the sidebar before asking a question.")
-        return
-    if not cfg["model"]:
-        st.warning("Enter a Gemini model ID in Settings before asking a question.")
-        return
-    if cfg["model_validation_error"]:
-        st.error(cfg["model_validation_error"])
+    if st.session_state.question_count >= MAX_QUESTIONS and not is_retry:
+        st.warning(f"You've reached the {MAX_QUESTIONS}-question session limit.")
         return
 
-    client = get_client(cfg["key"])
     history = list(st.session_state.messages)
+    if is_retry and len(history) >= 2 and history[-1]["role"] == "assistant":
+        history = history[:-2]
+    user_prompt = prompt
     with st.chat_message("user", avatar=":material/person:"):
         st.markdown(prompt)
 
-    sources, answer = [], ""
+    sources, answer, answered_from = [], "", ""
+    retryable = False
+    counted_answer = False
+    question_id = hashlib.sha1(f"{time.time_ns()}:{prompt}".encode()).hexdigest()[:12]
     with st.chat_message("assistant", avatar=":material/menu_book:"):
-        active_model = cfg["model"]
-        operation = "answer"
+        should_answer = True
         try:
-            with st.spinner("Searching your documents"):
-                query = condense(client, cfg["model"], history, prompt) if cfg["followups"] else prompt
-                active_model = cfg["embed_model"]
-                operation = "embedding"
-                hits = retrieve(client, cfg, query)
-            if not hits:
-                answer = ("No passages in your documents match this question closely enough. "
-                          "Try rephrasing it, lowering the minimum match in Settings, "
-                          "or adding more documents.")
+            direct_url = _prompt_url(prompt)
+            if direct_url:
+                added, link_message = add_link(client, cfg, direct_url)
+                if not added and "already in the library" not in link_message:
+                    answer = link_message
+                    st.error(answer)
+                    should_answer = False
+                elif re.fullmatch(r"https?://\S+", prompt.strip(), flags=re.IGNORECASE):
+                    prompt = "Summarize this link"
+            elif _asks_for_unindexed_link(prompt) and not any(
+                item.get("url") for item in st.session_state.docs.values()
+            ):
+                answer = "I don't have a link yet. Paste a URL in the chat or use Add a link in the sidebar."
                 st.markdown(answer)
-            else:
-                passages = [st.session_state.chunks[i] for i, _ in hits]
-                sources = [
-                    {"n": n, "doc": c["doc"], "page": c["page"], "score": s, "text": c["text"]}
-                    for n, (c, (_, s)) in enumerate(zip(passages, hits), 1)
-                ]
-                active_model = cfg["model"]
-                operation = "answer"
-                answer = st.write_stream(stream_answer(client, cfg, prompt, passages, history))
-                if cfg["show_sources"]:
-                    render_sources(sources)
-        except Exception as e:  # noqa: BLE001
-            answer = explain(e, active_model, operation)
-            st.error(answer)
-            sources = []
+                should_answer = False
 
-    st.session_state.messages.append({"role": "user", "content": prompt})
-    st.session_state.messages.append({"role": "assistant", "content": answer, "sources": sources})
+            if should_answer:
+                with st.spinner("Searching your sources"):
+                    query = condense(client, cfg, history, prompt) if cfg["followups"] else prompt
+                    hits = retrieve(client, cfg, query)
+                passages = [st.session_state.chunks[index] for index, _ in hits]
+                for number, (chunk, (_, score)) in enumerate(zip(passages, hits), 1):
+                    entry = st.session_state.docs.get(chunk["doc_id"], {})
+                    sources.append({
+                        "n": number, "doc": chunk["doc"], "page": chunk.get("page"),
+                        "score": score, "text": chunk["text"],
+                        "kind": chunk.get("kind", "document"), "url": chunk.get("url"),
+                        "image_data": entry.get("image_data"),
+                    })
+
+                mode = cfg["search_mode"]
+                use_web = cfg["search_web"] and mode != "Documents only" and (
+                    mode == "Documents + web" or not passages
+                )
+                image_context, seen_images = [], set()
+                for chunk in passages:
+                    entry = st.session_state.docs.get(chunk["doc_id"], {})
+                    if (entry.get("kind") == "image" and entry.get("image_data")
+                            and chunk["doc_id"] not in seen_images):
+                        image_context.append((entry["image_data"], entry["mime_type"]))
+                        seen_images.add(chunk["doc_id"])
+                        if len(image_context) == 3:
+                            break
+
+                if not passages and not use_web:
+                    answer = "No matching source passages were found. Add a source or turn on Search the web."
+                    st.info(answer)
+                else:
+                    try:
+                        answer, used_model, web_sources, stream = stream_answer(
+                            client, cfg, prompt, passages, history, use_web, image_context,
+                        )
+                        if use_web and not passages and not web_sources:
+                            answer = "Web search is unavailable right now. Please try again later."
+                            st.error(answer)
+                            retryable = True
+                        else:
+                            if used_model != cfg["model"]:
+                                answer += f"\n\n*Answered with fallback model: {used_model}*"
+                            if use_web and not web_sources and passages:
+                                answer = ""
+                                raise RuntimeError("Search returned no web source citations.")
+                            st.write_stream(stream)
+                            sources.extend(web_sources)
+                            kinds = {source["kind"] for source in sources}
+                            labels = [
+                                label for kind, label in (
+                                    ("document", "Documents"), ("link", "Links"),
+                                    ("image", "Images"),
+                                ) if kind in kinds
+                            ]
+                            if web_sources:
+                                labels.append("Web")
+                            answered_from = " / ".join(labels) if labels else "Web"
+                            st.caption(f"Answered from: {answered_from}")
+                            if cfg["show_sources"]:
+                                render_sources(sources)
+                            counted_answer = True
+                    except Exception as web_error:  # noqa: BLE001
+                        logger.exception("Gemini answer generation failed")
+                        if use_web and passages:
+                            try:
+                                answer, used_model, _, stream = stream_answer(
+                                    client, cfg, prompt, passages, history, False, image_context,
+                                )
+                                if used_model != cfg["model"]:
+                                    answer += f"\n\n*Answered with fallback model: {used_model}*"
+                                answer += "\n\nWeb search is unavailable, so this answer uses your indexed sources only."
+                                st.write_stream(answer_chunks(answer))
+                                st.info("Web search is unavailable, so this answer uses your indexed sources only.")
+                                kinds = {source["kind"] for source in sources}
+                                answered_from = " / ".join(
+                                    label for kind, label in (
+                                        ("document", "Documents"), ("link", "Links"),
+                                        ("image", "Images"),
+                                    ) if kind in kinds
+                                )
+                                st.caption(f"Answered from: {answered_from}")
+                                if cfg["show_sources"]:
+                                    render_sources(sources)
+                                counted_answer = True
+                            except Exception:  # noqa: BLE001
+                                logger.exception("Gemini sources-only fallback failed")
+                                answer = explain(web_error, operation="web")
+                                st.error(answer)
+                                retryable = True
+                        else:
+                            answer = explain(web_error, operation="web" if use_web else "answer")
+                            st.error(answer)
+                            retryable = True
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Question processing failed")
+            answer = explain(exc, operation="answer")
+            st.error(answer)
+            retryable = True
+
+    assistant_message = {
+        "role": "assistant", "content": answer, "sources": sources,
+        "answered_from": answered_from, "retryable": retryable,
+        "question": user_prompt, "question_id": question_id,
+    }
+    if is_retry and st.session_state.messages and st.session_state.messages[-1]["role"] == "assistant":
+        st.session_state.messages[-1] = assistant_message
+    else:
+        st.session_state.messages.append({"role": "user", "content": user_prompt})
+        st.session_state.messages.append(assistant_message)
+    if counted_answer:
+        st.session_state.question_count += 1
 
 
 if __name__ == "__main__":
