@@ -625,10 +625,12 @@ def _read_http(url: str, max_bytes: int = MAX_LINK_BYTES):
 
         if response.is_redirect or response.is_permanent_redirect:
             location = response.headers.get("Location")
+            status = response.status_code
+            final_type = response.headers.get("Content-Type", "")
             response.close()
             if not location or redirects >= MAX_REDIRECTS:
                 raise LinkFetchError("redirect", "The page redirected too many times.",
-                                     status, response.headers.get("Content-Type", ""), current)
+                                     status, final_type, current)
             current = validate_public_url(urljoin(current, location))
             redirects += 1
             continue
@@ -661,7 +663,16 @@ def _read_http(url: str, max_bytes: int = MAX_LINK_BYTES):
                 if block:
                     body.extend(block)
                     if len(body) > max_bytes:
-                        raise LinkFetchError("large", "The page exceeds the 5 MB limit.")
+                        raise LinkFetchError("large", "The page exceeds the 5 MB limit.",
+                                             status, response.headers.get("Content-Type", ""), current)
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            if network_attempt < 1:
+                network_attempt += 1
+                continue
+            reason = "timeout" if isinstance(exc, requests.Timeout) else "network"
+            message = "The page took too long to respond." if reason == "timeout" else "The page could not be reached."
+            raise LinkFetchError(reason, message, status,
+                                 response.headers.get("Content-Type", ""), current) from exc
         finally:
             response.close()
         return bytes(body), response.headers.get("Content-Type", ""), current, status
@@ -736,8 +747,11 @@ def fetch_page(url: str) -> dict:
             "final_url": final_url, "content_type": content_type, "status": status,
         }
     if declared_type in SUPPORTED_IMAGE_TYPES:
-        raise LinkFetchError("unsupported", "The image format is not supported.",
-                             status, content_type, final_url)
+        return {
+            "kind": "image", "content": data, "mime_type": declared_type,
+            "title": urlparse(url).path.rsplit("/", 1)[-1] or urlparse(url).hostname,
+            "final_url": final_url, "content_type": content_type, "status": status,
+        }
 
     is_html = declared_type in ("text/html", "application/xhtml+xml")
     is_plain = declared_type == "text/plain"
@@ -1050,7 +1064,7 @@ def generate_with_fallback(client, cfg, contents, google_search: bool = False,
             status = getattr(exc, "status_code", None)
             if status is None:
                 status = getattr(exc, "code", None)
-            if status in (401, 403):
+            if status in (400, 401, 403):
                 raise
             text = str(exc).lower()
             compatible_fallback = (
@@ -1335,7 +1349,8 @@ def sidebar(generation_models: list[str], embedding_models: list[str], model_err
             pages = f"{d['pages']} pages, " if d.get("pages", 0) > 1 else ""
             st.markdown(
                 f'<div class="fo-doc"><b>{html.escape(kind)}: {html.escape(d["name"])}</b>'
-                f'<span>{pages}{d["passages"]} passages · indexed {html.escape(d["created_at"])}</span></div>',
+                f'<span>{pages}{d["passages"]} passages · indexed '
+                f'{html.escape(d.get("created_at", "in this session"))}</span></div>',
                 unsafe_allow_html=True,
             )
             if d.get("url"):
@@ -1357,7 +1372,6 @@ def sidebar(generation_models: list[str], embedding_models: list[str], model_err
                                icon=":material/data_object:")
             if st.button("Clear conversation", icon=":material/restart_alt:"):
                 st.session_state.messages = []
-                st.session_state.question_count = 0
                 st.rerun()
         else:
             st.caption("No messages yet.")
@@ -1583,7 +1597,8 @@ def main() -> None:
                             retryable = True
                         else:
                             if used_model != cfg["model"]:
-                                answer += f"\n\n*Answered with fallback model: {used_model}*"
+                                stream = list(stream)
+                                stream.append(f"\n\n*Answered with fallback model: {used_model}*")
                             if use_web and not web_sources and passages:
                                 answer = ""
                                 raise RuntimeError("Search returned no web source citations.")
